@@ -1,0 +1,158 @@
+#Requires -Version 5.1
+# ╔══════════════════════════════════════════════════════════════════════════╗
+# ║ AHK LOGGER + SUSPICIOUS APP LOGGER - Side-by-Side Console            ║
+# ║ (Visualizer completely removed - only the two loggers remain)        ║
+# ╚══════════════════════════════════════════════════════════════════════════╝
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# ─── AHK Logger setup ────────────────────────────────────────
+$logPath = "C:\ToolsCLD\AHK_Script_Detections.csv"
+if (-not (Test-Path "C:\ToolsCLD")) { New-Item -ItemType Directory -Path "C:\ToolsCLD" -Force | Out-Null }
+if (-not (Test-Path $logPath)) {
+    "Time,ProcessName,PID,Path,CommandLine,ParentName,ParentPID,Reason" | Out-File $logPath -Encoding utf8
+}
+$script:ahkKnown = @{}
+$script:ahkCounter = 0 # runs every 10 ticks × 500ms = ~5s
+
+# ─── Suspicious App Logger setup ─────────────────────────────
+$dxWhitelist = "obs|discord|steam|chrome|msedge|firefox|nvidia|amd|explorer"
+$script:dxKnown = @{}
+$script:dxCounter = 0 # runs every 4 ticks × 500ms = ~2s
+
+# ─── Side-by-side console output helper ──────────────────────
+$colWidth = 46
+function Write-SplitLine {
+    param(
+        [string]$left = "",
+        [string]$right = "",
+        [ConsoleColor]$lc = [ConsoleColor]::Gray,
+        [ConsoleColor]$rc = [ConsoleColor]::Gray
+    )
+    # Truncate each side to column width
+    $l = if ($left.Length -gt $colWidth) { $left.Substring(0,$colWidth) } else { $left.PadRight($colWidth) }
+    $r = if ($right.Length -gt $colWidth) { $right.Substring(0,$colWidth) } else { $right }
+    Write-Host $l -ForegroundColor $lc -NoNewline
+    Write-Host " | " -ForegroundColor DarkGray -NoNewline
+    Write-Host $r -ForegroundColor $rc
+}
+
+# ─── Print static header ─────────────────────────────────────
+Write-Host ""
+Write-Host ("=" * ($colWidth * 2 + 3)) -ForegroundColor DarkGray
+Write-SplitLine `
+    -left " AHK / Script Logger" `
+    -right " Suspicious App Logger" `
+    -lc Cyan -rc Yellow
+Write-Host ("─" * $colWidth + "─┼─" + "─" * $colWidth) -ForegroundColor DarkGray
+Write-Host ""
+Write-Host "AHK detections logging to: $logPath" -ForegroundColor DarkCyan
+Write-Host "Monitors active. Ctrl+C to exit." -ForegroundColor DarkGray
+Write-Host ""
+
+# ─── Shared scan timer ───────────────────────────────────────
+$scanTimer = New-Object System.Windows.Threading.DispatcherTimer
+$scanTimer.Interval = [TimeSpan]::FromMilliseconds(500)
+$scanTimer.Add_Tick({
+    # ── AHK scan (~every 5 s) ─────────────────────────────────
+    $script:ahkCounter++
+    if ($script:ahkCounter -ge 10) {
+        $script:ahkCounter = 0
+        try {
+            $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.Name -notin @("Idle","System","Registry","Memory Compression",
+                                 "csrss","wininit","services","lsass","smss",
+                                 "MsMpEng","NisSrv","NgcIso","LsaIso") -and
+                $_.Id -gt 0 -and $null -ne $_.Path
+            }
+            foreach ($proc in $procs) {
+                $reason = ""; $cmdLine = ""; $parentName = "N/A"; $parentPid = "N/A"
+                try {
+                    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.Id)" -EA SilentlyContinue
+                    if ($cim) {
+                        $cmdLine = $cim.CommandLine
+                        $parentPid = $cim.ParentProcessId
+                        if ($parentPid -gt 0) {
+                            $pp = Get-Process -Id $parentPid -EA SilentlyContinue
+                            $parentName = if ($pp) { $pp.ProcessName } else { "Unknown/Dead" }
+                        }
+                    }
+                } catch {}
+                if ($proc.ProcessName -match "AutoHotkey|ahk2exe") { $reason = "AHK name match" }
+                elseif ($cmdLine -match '\.ahk\b|\.ahk"|\AutoHotkey\.exe') { $reason = "AHK in cmdline" }
+                elseif ($proc.MainWindowHandle -ne 0 -and
+                        (Get-Process -Id $proc.Id -EA SilentlyContinue).MainWindowTitle -match "AutoHotkey"){ $reason = "AHK window title" }
+                elseif ($proc.MainWindowHandle -eq 0 -and
+                        $proc.StartTime -gt (Get-Date).AddMinutes(-60) -and
+                        $parentName -match "cmd|powershell|wscript|cscript|mshta|explorer") { $reason = "Hidden+script parent" }
+                if ($reason) {
+                    $key = "$($proc.ProcessName)-$($proc.Id)"
+                    if (-not $script:ahkKnown.ContainsKey($key)) {
+                        $script:ahkKnown[$key] = $true
+                        $entry = [PSCustomObject]@{
+                            Time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+                            ProcessName = $proc.ProcessName
+                            PID = $proc.Id
+                            Path = $proc.Path
+                            CommandLine = $cmdLine
+                            ParentName = $parentName
+                            ParentPID = $parentPid
+                            Reason = $reason
+                        }
+                        $entry | Export-Csv -Path $logPath -NoTypeInformation -Append
+                        Write-SplitLine `
+                            -left "DETECTED: $($proc.ProcessName) (PID $($proc.Id))" `
+                            -right "" `
+                            -lc Red
+                        Write-SplitLine `
+                            -left " Reason: $reason" `
+                            -right "" `
+                            -lc DarkRed
+                    }
+                }
+            }
+        } catch {
+            Write-SplitLine -left "[AHK ERR] $_" -right "" -lc DarkYellow
+        }
+    }
+
+    # ── DX / Suspicious App scan (~every 2 s) ─────────────────
+    $script:dxCounter++
+    if ($script:dxCounter -ge 4) {
+        $script:dxCounter = 0
+        Get-Process | ForEach-Object {
+            try {
+                if (
+                    $_.Modules.ModuleName -match "dxgi.dll|d3d11.dll|d3d12.dll" -and
+                    $_.ProcessName -notmatch $dxWhitelist
+                ) {
+                    $key = "$($_.ProcessName)-$($_.Id)"
+                    if (-not $script:dxKnown.ContainsKey($key)) {
+                        $script:dxKnown[$key] = $true
+                        $hasWin = ($_.MainWindowHandle -ne 0)
+                        Write-SplitLine `
+                            -left "" `
+                            -right "FOUND: $($_.ProcessName) (PID $($_.Id))" `
+                            -rc Yellow
+                        Write-SplitLine `
+                            -left "" `
+                            -right " Win:$hasWin | $($_.MainModule.FileName)" `
+                            -rc DarkYellow
+                    }
+                }
+            } catch {}
+        }
+    }
+})
+$scanTimer.Start()
+
+# ─── Main dispatcher loop (keeps timer alive) ────────────────────────
+try {
+    [System.Windows.Threading.Dispatcher]::Run()
+}
+finally {
+    Write-Host "`nShutting down monitors..." -ForegroundColor Yellow
+    $scanTimer.Stop()
+    Write-Host "Done." -ForegroundColor Green
+}
